@@ -1,0 +1,1 @@
+Good morning everyone, and welcome to the weekly product meeting. First, the mobile release is on track for Friday. The team fixed the login bug and improved the loading time by thirty percent. Second, customer support received fewer tickets this week. Finally, please send your quarterly goals to me before Thursday. Thank you, that is all for today.

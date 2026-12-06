@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.env
+
+# Generated data: keep only the short speech samples (used by the real-model tests)
+# and the small benchmark metrics; the 36 min recording is recreated by
+# scripts/make_long_sample.py and full transcripts by scripts/benchmark_long.py.
+samples/*
+!samples/.gitkeep
+!samples/meeting_en.*
+!samples/support_call_en.*
+outputs/*
+!outputs/*.metrics.json
+
+# Local notes (form answers), never published
+ANSWERS.md
