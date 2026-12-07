@@ -15,5 +15,5 @@ samples/*
 outputs/*
 !outputs/*.metrics.json
 
-# Local notes (form answers), never published
-ANSWERS.md
+# Local context for coding sessions
+CLAUDE.md

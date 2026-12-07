@@ -25,6 +25,7 @@ $ transcribe samples/meeting_en.mp3 -f txt --timestamps
 8. [Testing](#8-testing)
 9. [Configuration](#9-configuration)
 10. [Limitations and production next steps](#10-limitations-and-production-next-steps)
+11. [System design: running it as a service at scale](#11-system-design-running-it-as-a-service-at-scale)
 
 ---
 
@@ -450,3 +451,101 @@ variables (prefix `STT_`) or a `.env` file (see [.env.example](.env.example)).
   exported as metrics; production would add structured logs and request tracing.
 * **Security:** uploads are size-limited and never executed; production would add authentication,
   rate limiting and retention policies for audio, which is often personal data.
+
+---
+
+## 11. System design: running it as a service at scale
+
+Part 2 of the task asks for design thoughts only, so nothing below is implemented. Each point
+notes what the current code already does on a single machine; the design keeps the same
+structure and moves the in-process parts to shared infrastructure.
+
+```
+ client ──► API servers ──► PostgreSQL (jobs, chunk progress)
+   │        (stateless)  └─► queue ──► workers (CPU/GPU) ──► object storage
+   │                                     run transcribe_file  (audio, transcripts)
+   └── pre-signed upload ────────────────────────────────────►┘
+        (large files bypass the API)        webhook / polling ◄── job done
+```
+
+### How would concurrent uploads be handled?
+
+Receiving a file is cheap network I/O; transcribing it is expensive CPU/GPU work (about 1 minute
+of compute per 7 minutes of audio on CPU here). The two are kept apart:
+
+* **API servers only accept uploads and create jobs**, never transcribe. They are stateless and
+  async, so many uploads run in parallel and more servers can be added behind a load balancer.
+* **Large files bypass the API:** the client gets a pre-signed URL and uploads straight to object
+  storage, with multipart upload so a broken connection can resume.
+* **Cheap checks first:** size, audio track and duration are checked before a job is queued, so
+  bad files never take a worker (the same order as `audio.py`).
+* **A queue absorbs bursts:** a fixed pool of workers takes one job each; a burst of uploads waits
+  in the queue instead of overloading machines. Workers scale with queue length, and chunks of one
+  long file can run on different workers.
+* **Fairness and protection:** per-customer rate limits and concurrency caps, separate queues for
+  short and long files (one 4-hour recording must not block many 30-second clips), an
+  `Idempotency-Key` header plus a content hash so a repeated upload reuses the existing job, and
+  `429 Retry-After` when the queue is full.
+
+*Today:* uploads stream to disk in 1 MB pieces with the size limit enforced during the upload,
+long files go to a background job (`202` + job id), and a semaphore limits concurrent
+transcriptions.
+
+### How would audio and transcripts be stored?
+
+| Data | Store | Notes |
+|---|---|---|
+| Audio (large, binary, never changes) | Object storage (S3/GCS), private, encrypted | `audio/{customer}/{job_id}/original.mp3`, plus the normalized 16 kHz WAV so a retry skips decoding. Audio is often personal data: a lifecycle rule deletes it after a retention period (e.g. 30 days) or on request. |
+| Transcripts | Object storage, one JSON per version | `transcripts/{job_id}/v1.json` with segments, words, confidence and model info. SRT/VTT/TXT are generated from the JSON on request (milliseconds), not stored. A re-run with a better model becomes a new version. |
+| Job metadata | PostgreSQL | `jobs` (id, customer, status, attempts, file location, content hash, duration, model, times, error) and `chunks` (job, index, status, attempts, result location), which make resuming possible. |
+| Search (if needed) | PostgreSQL full-text search or OpenSearch | Transcript text only. |
+
+Audio does not go into the database: it is too large and too expensive to store there.
+
+*Today:* jobs live in memory with a 1-hour expiry and uploads are deleted right after processing.
+That is fine for a single process, but jobs are lost on restart, which the database fixes.
+
+### How are failed transcriptions retried or recovered?
+
+* **Permanent vs temporary failures.** A corrupt, non-audio or too-long file fails on every
+  attempt, so it fails at once with a clear reason (the typed `AudioError` subclasses with
+  400/404/413/415 already exist). A worker crash, out-of-memory error, GPU error, storage timeout
+  or deploy restart is temporary and retried.
+* **Nothing silently lost.** The queue gives a job to a worker with a time lease renewed by a
+  heartbeat; if the worker dies, the lease expires and another worker takes the job.
+* **Backoff and a limit.** Retries wait longer each time, with jitter (e.g. 30 s, 2 min, 10 min),
+  up to 3 attempts. Then the job goes to a dead-letter queue, its status becomes `failed` with
+  the error, an alert fires, and it can be replayed once the cause is fixed.
+* **Safe to repeat.** Results go to fixed locations and status changes are conditional, so a job
+  processed twice still ends up correct.
+* **Resume per chunk.** Each finished chunk is saved, so a 3-hour file that fails at 2 h 50 min
+  resumes from its last finished chunk. The merge (timestamp shift, ownership by word, duplicate
+  removal) gives the same result whether chunks ran in one go or across retries.
+* **Fallbacks.** After out-of-memory, retry with smaller chunks; if the GPU fails, use a CPU
+  worker; where VAD detects speech but no words came back, re-decode just that stretch.
+* **Watchdog and visibility.** Jobs stuck in `running` far longer than the real-time factor
+  predicts are reset. Clients see `queued / running / retrying / failed (reason) / done`, and
+  metrics track failure rate, retries and dead-letter size.
+
+*Today:* any failure is caught and recorded on the job; `GET /jobs/{id}` shows `failed` and the
+reason.
+
+### How would it be exposed as an API?
+
+A versioned REST API (`/v1`) with the same two modes the code already has:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/transcriptions` | Short audio (up to 15 min): transcript in the same response |
+| `POST /v1/uploads` | Returns a pre-signed URL for a direct upload to storage |
+| `POST /v1/jobs` | File reference + options (language, model, formats, `webhook_url`) → `202` + job id |
+| `GET /v1/jobs/{id}` | Status and progress (e.g. chunk 3 of 6, 50%) |
+| `GET /v1/jobs/{id}/transcript?format=json\|srt\|vtt\|txt` | The result |
+| `DELETE /v1/jobs/{id}` | Cancel, or delete the audio and transcript |
+
+Around it: a signed (HMAC) webhook when a job finishes, so polling is optional; API keys or OAuth2
+tokens; per-key rate limits and quotas; `Idempotency-Key` for safe retries; one JSON error format
+(`{"error", "detail"}` with 400/404/409/413/415/429); OpenAPI docs and an interactive `/docs` page
+generated by FastAPI (client SDKs can be generated from it); health and readiness checks for the
+load balancer. Live captions would be a separate WebSocket endpoint returning partial results,
+since streaming needs a different design than file-based jobs.
